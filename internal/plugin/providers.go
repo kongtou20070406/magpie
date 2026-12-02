@@ -19,6 +19,7 @@ import (
 
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/lastgood"
+	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/steady"
 )
@@ -919,15 +920,17 @@ func Settle() {
 	Told()
 	refreshing.Wait()
 	Restart()
-	// and no host goes on finishing its calls in a folder going away
-	hostMu.Lock()
-	hs := make([]*host, 0, len(retiring))
-	for h := range retiring {
+	// Include a replaced host even if its retire goroutine hasn't run yet.
+	// No host keeps a sign-in or finishes a call in the test's old folder.
+	live.Lock()
+	hs := make([]*host, 0, len(live.hosts))
+	for h := range live.hosts {
 		hs = append(hs, h)
 	}
-	hostMu.Unlock()
+	live.Unlock()
 	for _, h := range hs {
 		h.stop()
+		<-h.dead
 	}
 	// nor a sync the library started when a host noted its tools, which
 	// writes agents' settings in the folder (#7611)
@@ -1258,23 +1261,130 @@ type Authorization struct {
 // already signed in replaces that one's instead.
 const NewAccount = "new"
 
+type signInSession struct {
+	host       *host
+	rawSession string
+	finishing  bool
+}
+
+// Each host numbers its own sessions from one. Only this process's tokens
+// leave this package, so callbacks can find the host that has their state.
+var signInSessions = struct {
+	sync.Mutex
+	next    uint64
+	byToken map[string]*signInSession
+}{byToken: make(map[string]*signInSession)}
+
+var (
+	errSignInEnded    = errors.New("this plugin sign-in has ended. Start it again")
+	errSignInHostGone = errors.New("the plugin host stopped during sign-in. Start it again")
+)
+
+// pinSignInHost reserves a pin before releasing hostMu, so a concurrent
+// restart leaves the host alive even before authorize takes its call slot.
+func pinSignInHost(ctx context.Context) (*host, string, error) {
+	if err := netproxy.Held(ctx); err != nil {
+		return nil, "", err
+	}
+	if err := lockHost(ctx); err != nil {
+		return nil, "", err
+	}
+	defer hostMu.Unlock()
+	h, err := getLocked(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	// fail holds h.mu while dropping the pins and marking the host dead.
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.alive() {
+		return nil, "", errSignInHostGone
+	}
+	signInSessions.Lock()
+	defer signInSessions.Unlock()
+	signInSessions.next++
+	token := strconv.FormatUint(signInSessions.next, 10)
+	signInSessions.byToken[token] = &signInSession{host: h}
+	h.signIns++
+	return h, token, nil
+}
+
+// DropSignIn releases an abandoned authorization. If Finish claimed the
+// session, it keeps the pin until its callback returns.
+func DropSignIn(session string) {
+	releaseSignIn(session, false)
+}
+
+func releaseSignIn(session string, finishing bool) {
+	signInSessions.Lock()
+	defer signInSessions.Unlock()
+	if s := signInSessions.byToken[session]; s != nil && s.finishing == finishing {
+		delete(signInSessions.byToken, session)
+		s.host.signIns--
+	}
+}
+
+// dropSignIns releases every session of a failed host. The caller holds h.mu
+// until h.dead is closed, so no new sign-in can be pinned to it meanwhile.
+func (h *host) dropSignIns() {
+	signInSessions.Lock()
+	defer signInSessions.Unlock()
+	if h.signIns == 0 {
+		return
+	}
+	for token, s := range signInSessions.byToken {
+		if s.host == h {
+			delete(signInSessions.byToken, token)
+		}
+	}
+	h.signIns = 0
+}
+
 // Authorize begins an OAuth sign-in to account (a key, or NewAccount),
 // through the proxy ctx names (netproxy.With): the plugin's requests for
 // it, there and in Finish, go through that one (#1663).
 // A plugin that can't start one says why ({ type: "failed", error }), and
-// that is the error (plugins#658).
+// that is the error (plugins#658). A successful authorization must be
+// finished or dropped.
 func Authorize(ctx context.Context, provider string, method int, inputs map[string]string, account string) (Authorization, error) {
+	h, token, err := pinSignInHost(ctx)
+	if err != nil {
+		return Authorization{}, err
+	}
+	authorized := false
+	defer func() {
+		if !authorized {
+			DropSignIn(token)
+		}
+	}()
 	var r struct {
 		OK    bool   `json:"ok"`
 		Error string `json:"error"`
 		Authorization
 	}
-	if err := Call(ctx, "authorize", map[string]any{"provider": provider, "method": method, "inputs": inputs, "account": account, "proxy": proxyOf(ctx)}, &r); err != nil {
+	if err := h.call(ctx, "authorize", map[string]any{"provider": provider, "method": method, "inputs": inputs, "account": account, "proxy": proxyOf(ctx)}, &r); err != nil {
 		return Authorization{}, err
 	}
 	if !r.OK {
 		return Authorization{}, failure(r.Error)
 	}
+	if r.Session == "" {
+		return Authorization{}, errors.New("the plugin host returned an empty sign-in session")
+	}
+	signInSessions.Lock()
+	s := signInSessions.byToken[token]
+	if s != nil {
+		s.rawSession = r.Session
+	}
+	signInSessions.Unlock()
+	if s == nil {
+		return Authorization{}, errSignInHostGone
+	}
+	r.Session = token
+	authorized = true
 	return r.Authorization, nil
 }
 
@@ -1300,12 +1410,35 @@ func failure(why string) error {
 // a "code" one with the code pasted back, through the proxy Authorize was
 // given. It gives where the sign-in was saved.
 func Finish(ctx context.Context, session, code string) (Saved, error) {
+	signInSessions.Lock()
+	s := signInSessions.byToken[session]
+	if s == nil || s.rawSession == "" || s.finishing {
+		signInSessions.Unlock()
+		if err := ctx.Err(); err != nil {
+			return Saved{}, err
+		}
+		return Saved{}, errSignInEnded
+	}
+	s.finishing = true
+	signInSessions.Unlock()
+	// Keep the pin until after call releases its slot. DropSignIn may run
+	// concurrently with a callback being cancelled.
+	defer releaseSignIn(session, true)
+	if err := netproxy.Held(ctx); err != nil {
+		return Saved{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Saved{}, err
+	}
 	var r struct {
 		OK    bool   `json:"ok"`
 		Error string `json:"error"`
 		Saved
 	}
-	if err := Call(ctx, "callback", map[string]any{"session": session, "code": code}, &r); err != nil {
+	if err := s.host.call(ctx, "callback", map[string]any{"session": s.rawSession, "code": code}, &r); err != nil {
+		if !s.host.alive() && ctx.Err() == nil {
+			return Saved{}, errSignInHostGone
+		}
 		return Saved{}, err
 	}
 	if !r.OK {

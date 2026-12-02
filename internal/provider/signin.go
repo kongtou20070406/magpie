@@ -110,6 +110,8 @@ type signInFlow struct {
 	site     string           // where to sign in, for an agent with more than one (ZCode: "zai" or "bigmodel")
 	plugin   string           // a plugin's sign-in session, finished with the code pasted back
 	claude   *claudeCLISignIn // Claude Code's own sign-in, run by magpie
+	// pluginWait bounds a pasted-code sign-in, including its code exchange.
+	pluginWait context.Context
 	// pluginPorts are where a plugin's browser sign-in comes back to on
 	// this machine, for its address pasted (pluginsignin_paste.go)
 	pluginPorts []string
@@ -493,16 +495,19 @@ func SubmitSignInCallback(id, raw string) error {
 	if !ok {
 		return errors.New("no such sign-in")
 	}
-	if s.plugin != "" {
+	s.mu.Lock()
+	pluginCode, pluginCallback, pluginKey, claudePaste := s.st.PasteCode, s.pluginPorts != nil, s.pluginKey != nil, s.claude != nil
+	s.mu.Unlock()
+	if pluginCode {
 		return s.pluginCode(raw)
 	}
-	if s.pluginPorts != nil {
+	if pluginCallback {
 		return s.pluginCallback(raw)
 	}
-	if s.pluginKey != nil {
+	if pluginKey {
 		return s.pastedPluginKey(raw)
 	}
-	if s.claude != nil {
+	if claudePaste {
 		return s.claudePaste(raw)
 	}
 	return s.pastedCallback(raw)

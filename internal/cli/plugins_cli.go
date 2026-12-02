@@ -687,6 +687,7 @@ func pluginLogin(ctx context.Context, name, method string) error {
 		if err != nil {
 			return err
 		}
+		defer plugin.DropSignIn(a.Session)
 		if a.URL != "" {
 			// the user may keep sign-in pages to a browser of their own; a
 			// page the plugin's CLI opened itself is open either way

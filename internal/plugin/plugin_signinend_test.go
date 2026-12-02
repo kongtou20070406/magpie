@@ -28,6 +28,89 @@ func signInEnd(t *testing.T) (context.Context, string) {
 	return ctx, os.Getenv("HOME")
 }
 
+func authorizeSignInEnd(t *testing.T, ctx context.Context, method int) (Authorization, *host) {
+	t.Helper()
+	a, err := Authorize(ctx, "signinend", method, nil, NewAccount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { DropSignIn(a.Session) })
+	hostMu.Lock()
+	h := current
+	hostMu.Unlock()
+	if h == nil {
+		t.Fatal("no host after Authorize")
+	}
+	return a, h
+}
+
+func waitForSignInHostToStop(t *testing.T, h *host) {
+	t.Helper()
+	select {
+	case <-h.dead:
+	case <-time.After(15 * time.Second):
+		t.Fatal("the sign-in's host did not stop")
+	}
+}
+
+func TestSignInFinishesOnRetiredHost(t *testing.T) {
+	ctx, _ := signInEnd(t)
+	a, h := authorizeSignInEnd(t, ctx, 8)
+	Restart()
+	if saved, err := Finish(ctx, a.Session, ""); err != nil || saved.Provider != "signinend" {
+		t.Fatalf("Finish after Restart = %+v, %v", saved, err)
+	}
+	waitForSignInHostToStop(t, h)
+}
+
+func TestSignInSessionsAreUniqueAcrossHosts(t *testing.T) {
+	ctx, home := signInEnd(t)
+	if err := os.WriteFile(filepath.Join(home, "go"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a1, h1 := authorizeSignInEnd(t, ctx, 0)
+	Restart()
+	a2, h2 := authorizeSignInEnd(t, ctx, 8)
+	if h1 == h2 {
+		t.Fatal("Authorize after Restart used the same host")
+	}
+	if a1.Session == a2.Session {
+		t.Fatalf("both hosts' first sign-ins have session %q", a1.Session)
+	}
+	if saved, err := Finish(ctx, a1.Session, ""); err != nil || saved.Provider != "signinend" {
+		t.Fatalf("Finish on retired host = %+v, %v", saved, err)
+	}
+	waitForSignInHostToStop(t, h1)
+	if saved, err := Finish(ctx, a2.Session, ""); err != nil || saved.Provider != "signinend" {
+		t.Fatalf("Finish on new host = %+v, %v", saved, err)
+	}
+}
+
+func TestDroppedSignInLetsHostStop(t *testing.T) {
+	ctx, _ := signInEnd(t)
+	a, h := authorizeSignInEnd(t, ctx, 6)
+	DropSignIn(a.Session)
+	Restart()
+	waitForSignInHostToStop(t, h)
+	if _, err := Finish(ctx, a.Session, ""); !errors.Is(err, errSignInEnded) {
+		t.Fatalf("Finish after DropSignIn = %v", err)
+	}
+}
+
+func TestSettleDropsRetiredSignIns(t *testing.T) {
+	ctx, _ := signInEnd(t)
+	a, h := authorizeSignInEnd(t, ctx, 8)
+	Restart()
+	Settle()
+	waitForSignInHostToStop(t, h)
+	if h.busy() {
+		t.Fatal("the stopped host still holds its sign-in")
+	}
+	if _, err := Finish(ctx, a.Session, ""); !errors.Is(err, errSignInEnded) {
+		t.Fatalf("Finish after the host stopped = %v", err)
+	}
+}
+
 // markedWithin is whether the plugin wrote $HOME/name within d.
 func markedWithin(home, name string, d time.Duration) bool {
 	for end := time.Now().Add(d); ; {

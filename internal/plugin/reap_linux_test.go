@@ -39,9 +39,11 @@ func TestHostReapedWhileItsChildHoldsStdout(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := range 3 {
-		if _, err := Providers(ctx); err != nil {
+		a, err := Authorize(ctx, "fakeco", 1, map[string]string{"where": "home"}, NewAccount)
+		if err != nil {
 			t.Fatalf("round %d: %v", i, err)
 		}
+		DropSignIn(a.Session)
 		hostMu.Lock()
 		h := current
 		hostMu.Unlock()

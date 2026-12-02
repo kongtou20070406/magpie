@@ -477,6 +477,9 @@ type host struct {
 	dead     chan struct{}
 	err      error
 	loaded   []Loaded
+	// signIns counts authorizations and pending OAuth sessions on this host,
+	// under the signInSessions lock.
+	signIns int
 	// renewing is how many sign-ins the host is renewing: stop lets them
 	// end, their new tokens saved, before it kills the host
 	renewing atomic.Int32
@@ -907,10 +910,9 @@ func tell(f func()) {
 	}()
 }
 
-// Restart stops the host, so the next call starts one with the plugins
-// as they are now. A host answering calls (a reply streaming, a sign-in
-// waiting for its browser) finishes them first, while the calls made
-// from now on go to the new one: a plugin updating never cuts a reply.
+// Restart retires the host, so the next regular call starts one with the
+// plugins as they are now. The old host finishes its calls and OAuth sign-ins
+// before it stops.
 func Restart() {
 	// the next host loads the plugins as they are now: what this magpie
 	// installed is not another magpie's change (checkList)
@@ -925,14 +927,14 @@ func Restart() {
 	changed()
 }
 
-// retireWait is how long a retired host may go on answering its calls.
+// retireWait is how long a retired host may finish its calls and sign-ins.
 var retireWait = 10 * time.Minute
 
 // retiring are the hosts finishing their calls before they stop.
 var retiring = map[*host]bool{}
 
-// retire stops h now when it answers no call, else once it has answered
-// them (retireWait at most), in the background.
+// retire stops h now if it is idle, else when its work ends or retireWait
+// has passed, in the background.
 func (h *host) retire() {
 	if !h.busy() {
 		h.stop()
@@ -959,10 +961,12 @@ func (h *host) retire() {
 	}()
 }
 
-// busy is whether h is answering a call: a slot is held by every live or
-// retiring call, so this counts a call whose body is still draining too.
+// busy counts live and draining calls, and OAuth sign-ins even between
+// their authorize and callback calls.
 func (h *host) busy() bool {
-	return len(h.slots) > 0
+	signInSessions.Lock()
+	defer signInSessions.Unlock()
+	return h.signIns > 0 || len(h.slots) > 0
 }
 
 // Running is whether a host is up.
@@ -1072,15 +1076,23 @@ func hostScript(name string, js []byte) (string, error) {
 // get is the running host, started (Bun downloaded, the plugins loaded)
 // when there is none.
 func get(ctx context.Context) (*host, error) {
-	checkList()
-	if err := hostMu.LockCtx(ctx); err != nil {
-		if e := bunNotReadyNow(err); e != nil {
-			return nil, e
-		}
-		return nil, fmt.Errorf("waiting for the plugin host: %w", err)
+	if err := lockHost(ctx); err != nil {
+		return nil, err
 	}
 	defer hostMu.Unlock()
 	return getLocked(ctx)
+}
+
+// lockHost checks for changes to the plugin list before taking hostMu.
+func lockHost(ctx context.Context) error {
+	checkList()
+	if err := hostMu.LockCtx(ctx); err != nil {
+		if e := bunNotReadyNow(err); e != nil {
+			return e
+		}
+		return fmt.Errorf("waiting for the plugin host: %w", err)
+	}
+	return nil
 }
 
 // getLocked requires hostMu. Gateway hooks bound both the lock wait and
@@ -1733,6 +1745,7 @@ func (h *host) fail(err error) {
 			h.err = err
 		}
 		why := h.err
+		h.dropSignIns()
 		close(h.dead)
 		var stops []func() bool
 		for _, c := range h.calls {

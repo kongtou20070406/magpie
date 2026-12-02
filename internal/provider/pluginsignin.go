@@ -42,7 +42,7 @@ func StartPluginSignInWith(id string, method int, inputs map[string]string, o Si
 		// through the proxy the sign-in takes: a plugin's own installer
 		// downloads with the plugin's fetch (plugin.InstallCLI)
 		installing, s.stop = context.WithCancel(s.via(context.Background()))
-	} else if err := s.pluginBegin(id, method, inputs); err != nil {
+	} else if err := s.pluginBegin(context.Background(), id, method, inputs); err != nil {
 		return SignInState{}, err
 	}
 	signIns.Lock()
@@ -59,7 +59,7 @@ func StartPluginSignInWith(id string, method int, inputs map[string]string, o Si
 			err := installCLI(installing, cli)
 			if err == nil {
 				forgetAccountCaches()
-				err = s.pluginBegin(id, method, inputs)
+				err = s.pluginBegin(installing, id, method, inputs)
 			}
 			if err != nil {
 				s.finish(SignInState{State: "failed", Error: err.Error()})
@@ -147,8 +147,8 @@ func InstallPluginCLI(ctx context.Context, id string) error {
 
 // pluginBegin asks the plugin for the page to open and waits for the
 // sign-in to finish there, or for the code the page shows.
-func (s *signInFlow) pluginBegin(id string, method int, inputs map[string]string) error {
-	ctx, cancel := context.WithTimeout(s.via(context.Background()), time.Minute)
+func (s *signInFlow) pluginBegin(parent context.Context, id string, method int, inputs map[string]string) error {
+	ctx, cancel := context.WithTimeout(s.via(parent), time.Minute)
 	a, err := plugin.Authorize(ctx, id, method, inputs, plugin.NewAccount)
 	cancel()
 	if err != nil {
@@ -156,10 +156,11 @@ func (s *signInFlow) pluginBegin(id string, method int, inputs map[string]string
 	}
 	wait, stop := context.WithTimeout(context.Background(), signInTimeout)
 	s.mu.Lock()
-	if s.st.State != "waiting" && s.st.State != "installing" {
+	if s.finished || s.st.State != "waiting" && s.st.State != "installing" {
 		// canceled while the CLI was installed
 		s.mu.Unlock()
 		stop()
+		plugin.DropSignIn(a.Session)
 		return nil
 	}
 	s.st.State, s.st.Installing = "waiting", ""
@@ -167,6 +168,11 @@ func (s *signInFlow) pluginBegin(id string, method int, inputs map[string]string
 	s.stop = stop
 	if a.Method == "code" {
 		s.st.PasteCode, s.plugin = true, a.Session
+		s.pluginWait = wait
+		s.stop = func() {
+			stop()
+			plugin.DropSignIn(a.Session)
+		}
 	} else if PluginPastesCallback(id, a.URL) {
 		// a browser that can't reach the plugin's port here ends on a page
 		// that won't load: its address finishes it
@@ -212,14 +218,14 @@ func (s *signInFlow) pluginCode(code string) error {
 		return errors.New("paste the code the sign-in page showed")
 	}
 	s.mu.Lock()
-	session := s.plugin
-	s.plugin = ""
-	waiting := s.st.State == "waiting"
-	s.mu.Unlock()
-	if session == "" || !waiting {
+	session, wait := s.plugin, s.pluginWait
+	if session == "" || s.st.State != "waiting" || s.finished {
+		s.mu.Unlock()
 		return errors.New("this sign-in is over; start it again")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	s.plugin, s.pluginWait = "", nil
+	s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(wait, 2*time.Minute)
 	defer cancel()
 	saved, err := plugin.Finish(ctx, session, code)
 	s.pluginDone(saved, err)
